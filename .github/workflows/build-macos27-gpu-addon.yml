@@ -1,0 +1,290 @@
+name: build-macos27-gpu-addon
+
+# Build the macOS 27.3 (26C5035r) NativeAdrenoMetal V2 bundle from TongHuaQWQ/NativeMetal
+# (feat/uke-a732-v2-perf, Adreno 732 0x43030b00, zero metal2vulkan / zero Turnip runtime),
+# macOS apfs_boot_util shim, unixnu-absentd stand-in, and desktop addon files on macOS
+# via UniXNU/UniXNU@main scripts/build-native-metal-plugin.py.
+
+on:
+  push:
+    branches:
+      - 'addon-ci-*'
+  workflow_dispatch:
+    inputs:
+      core_commit:
+        description: 'UniXNU/UniXNU commit (main with build-native-metal-plugin.py)'
+        required: true
+        default: 'e839161d2405ef2fcb4bea26ba72e6203aabc1bf'
+      native_metal_repo:
+        description: 'NativeMetal V2 git URL'
+        required: true
+        default: 'https://github.com/TongHuaQWQ/NativeMetal.git'
+      native_metal_commit:
+        description: 'NativeMetal V2 commit (feat/uke-a732-v2-perf)'
+        required: true
+        default: '211c5f87290d7ef6ff3c428c70ecfdf1b15f8ef4'
+      pagesize:
+        description: 'Codesign page size (4096 for 4K uke-macos_defconfig, 16384 for 16K)'
+        required: true
+        default: '4096'
+      runner:
+        description: 'GitHub Actions macOS runner label (Intel avoids ARM64 capacity queue)'
+        required: true
+        default: 'macos-26-intel'
+      xcode:
+        description: 'Xcode version on runner (e.g. 26.6 or 16.4; falls back to newest installed)'
+        required: true
+        default: '26.6'
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+
+jobs:
+  addon:
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    timeout-minutes: 180
+
+    steps:
+      - name: Diagnose runner environment
+        run: |
+          set -x
+          REQ="/Applications/Xcode_${{ inputs.xcode || '26.6' }}.app/Contents/Developer"
+          if [ -d "$REQ" ]; then
+            DEV="$REQ"
+          else
+            LATEST="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1)"
+            [ -n "$LATEST" ] && DEV="$LATEST/Contents/Developer" || DEV="$(xcode-select -p)"
+          fi
+          echo "DEVELOPER_DIR=$DEV" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$DEV"
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcode-select -p
+          xcrun --sdk macosx --show-sdk-path
+
+      - name: Check out device repository (for matched wire ABI headers)
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Check out UniXNU at pinned main commit
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_commit || 'e839161d2405ef2fcb4bea26ba72e6203aabc1bf' }}
+          path: UniXNU
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Check out NativeMetal V2 (A732) and sync wire ABI headers
+        working-directory: UniXNU
+        run: |
+          set -euxo pipefail
+          git submodule update --init --depth 1 drivers/Adreno740 drivers/GopFramebuffer kits/AdrenoPM4
+          cp ../device/drivers/Adreno740/NativeAdrenoABI.h drivers/Adreno740/NativeAdrenoABI.h
+          cp ../device/drivers/GopFramebuffer/NativeGOPWire.h drivers/GopFramebuffer/NativeGOPWire.h
+          rm -rf drivers/NativeMetal
+          git init -q drivers/NativeMetal
+          git -C drivers/NativeMetal fetch --depth 1 "${{ inputs.native_metal_repo || 'https://github.com/TongHuaQWQ/NativeMetal.git' }}" "${{ inputs.native_metal_commit || '211c5f87290d7ef6ff3c428c70ecfdf1b15f8ef4' }}"
+          git -C drivers/NativeMetal checkout --detach FETCH_HEAD
+          git -C drivers/NativeMetal rev-parse HEAD
+
+      - name: Install build dependencies (prebuilt conda-forge llvm-objcopy 23.1.7 + glslangValidator + brew bison bottle)
+        run: |
+          set -euxo pipefail
+          ARCH=$(uname -m)
+          mkdir -p "$HOME/.local/bin" "$HOME/tools"
+          if [ "$ARCH" = "arm64" ]; then
+            MM_SUBDIR="osx-arm64"
+          else
+            MM_SUBDIR="osx-64"
+          fi
+          curl -fsSL "https://micro.mamba.pm/api/micromamba/${MM_SUBDIR}/latest" | tar -xj -C "$HOME/.local" bin/micromamba
+          "$HOME/.local/bin/micromamba" create -y -p "$HOME/tools" -c conda-forge llvm-tools=23.1.7 glslang
+          # Expose only llvm-objcopy and glslangValidator on PATH so conda libraries/tools do not shadow macOS/Meson tools
+          ln -sf "$HOME/tools/bin/llvm-objcopy" "$HOME/.local/bin/llvm-objcopy"
+          ln -sf "$HOME/tools/bin/glslangValidator" "$HOME/.local/bin/glslangValidator"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+
+          if command -v brew >/dev/null 2>&1; then
+            brew install bison
+            BISON_BIN="$(brew --prefix bison)/bin"
+            echo "$BISON_BIN" >> "$GITHUB_PATH"
+            export PATH="$BISON_BIN:$PATH"
+            BREW_LLVM="$(brew --prefix llvm)"
+            mkdir -p "$(dirname "$BREW_LLVM")"
+            [ -e "$BREW_LLVM" ] || ln -sfn "$HOME/tools" "$BREW_LLVM"
+          fi
+          mkdir -p UniXNU/.cache/mesa-tools/bin
+          ln -sf "$(command -v bison)" UniXNU/.cache/mesa-tools/bin/bison
+          llvm-objcopy --version
+          glslangValidator --version | head -n 2
+          UniXNU/.cache/mesa-tools/bin/bison --version | head -n 2
+
+      - name: Install Rust 1.98.0 with rust-src
+        run: |
+          set -x
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98.0 --profile minimal --component rust-src
+          else
+            rustup self update || true
+            rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          fi
+          if [ -d "$HOME/.cargo/bin" ]; then
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          if command -v brew >/dev/null 2>&1 && brew --prefix rustup >/dev/null 2>&1; then
+            RUSTUP_BIN="$(brew --prefix rustup)/bin"
+            echo "$RUSTUP_BIN" >> "$GITHUB_PATH"
+            export PATH="$RUSTUP_BIN:$PATH"
+          fi
+          which rustup cargo rustc
+          cargo +1.98.0 --version
+          rustc +1.98.0 --version
+          which llvm-objcopy ninja pkg-config python3
+          python3 --version
+
+      - name: Cache Mesa venv and Cargo crates
+        uses: actions/cache@v4
+        with:
+          path: |
+            UniXNU/.cache/mesa-venv
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: macos27-native-metal-v2-${{ runner.arch }}-${{ inputs.core_commit || 'e839161d2405ef2fcb4bea26ba72e6203aabc1bf' }}-${{ inputs.native_metal_commit || '211c5f87290d7ef6ff3c428c70ecfdf1b15f8ef4' }}
+
+      - name: Build NativeAdrenoMetal V2 (A732), apfs_boot_util, absentd, and addon blob
+        working-directory: UniXNU
+        env:
+          UNIXNU_PAGE_SIZE: ${{ inputs.pagesize || '4096' }}
+        run: |
+          set -euxo pipefail
+          # Mesa's meson header probe misses dlfcn.h with the arm64e macos27 target; disk_cache.h needs it.
+          # Also stream meson setup live to stdout with a 300s timeout so any configure hang is immediately visible.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('scripts/build-turnip-darwin.py')
+          s = p.read_text()
+          old = "'-fstack-protector-strong']"
+          if old in s and '-DHAVE_DLFCN_H=1' not in s:
+              s = s.replace(old, "'-fstack-protector-strong', '-DHAVE_DLFCN_H=1', '-D_DARWIN_C_SOURCE=1']", 1)
+          old_cfg = "    if subprocess.run([str(c) for c in command], env=env, stdout=stream, stderr=subprocess.STDOUT).returncode:"
+          new_cfg = "    print('Running meson setup:', ' '.join(map(str, command)), flush=True)\n    if subprocess.run([str(c) for c in command], env=env, timeout=300).returncode:"
+          assert old_cfg in s, 'meson setup anchor not found in build-turnip-darwin.py'
+          s = s.replace(old_cfg, new_cfg, 1)
+          p.write_text(s)
+          PY
+
+          PAGESIZE="${UNIXNU_PAGE_SIZE:-4096}"
+          PLUGIN_DIR="$(pwd)/build/native-metal-plugin-macos27"
+          python3 scripts/build-native-metal-plugin.py \
+            --target macos27 \
+            --source drivers/NativeMetal \
+            --out "$PLUGIN_DIR/NativeAdrenoMetal.bundle" \
+            --pagesize "$PAGESIZE" \
+            --no-seed-cache
+
+          python3 - <<'PY'
+          import importlib.util
+          import json
+          import os
+          from pathlib import Path
+          import plistlib
+          import shutil
+          import subprocess
+          import tempfile
+
+          spec = importlib.util.spec_from_file_location('build_boot_runtime', 'scripts/build-boot-runtime.py')
+          bbr = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bbr)
+
+          pagesize = int(os.environ.get('UNIXNU_PAGE_SIZE', '4096'))
+          plugin = Path('build/native-metal-plugin-macos27').resolve()
+          out_dir = Path('build/addon-out').resolve()
+          if out_dir.exists():
+              shutil.rmtree(out_dir)
+          out_dir.mkdir(parents=True)
+
+          base_addon = out_dir / 'gpuaddon-base.bin'
+          env = dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin))
+          subprocess.run(
+              ['python3', 'scripts/make-gpu-addon.py', '--publish', '--no-daemon',
+               '--allow-no-shader-cache', '--prefix', 'GPUBundles', str(base_addon)],
+              env=env,
+              check=True,
+          )
+
+          with tempfile.TemporaryDirectory(prefix='addon-work-', dir='build') as td:
+              work = Path(td)
+              shimmed = bbr.build_boot_shims(work, base_addon, pagesize=pagesize)
+
+              absent = work / 'absent'
+              bbr.script('absent-service/build.py', absent, 'macos27', '--pagesize', str(pagesize))
+              with_absent = work / 'addon-absent.bin'
+              bbr.script('addon-add-dir.py', shimmed, with_absent, 'bin', absent / 'bin')
+
+              tmpl = work / 'user-template'
+              tmpl.mkdir()
+              (tmpl / '.skipbuddy').write_bytes(b'\n')
+
+              jobs = work / 'desktop-jobs'
+              jobs.mkdir()
+              (jobs / 'org.unixnu.icon-cache.generation.plist').write_bytes(
+                  plistlib.dumps(bbr.icon_cache_job(), fmt=plistlib.FMT_XML)
+              )
+
+              manual = work / 'desktop-share'
+              manual.mkdir()
+              (manual / 'manual-session').write_text('1\n')
+
+              final_addon = out_dir / 'gpuaddon-macos27.bin'
+              bbr.script(
+                  'addon-add-dir.py',
+                  with_absent,
+                  final_addon,
+                  'Library/User Template/Non_localized',
+                  tmpl,
+                  'Library/LaunchDaemons',
+                  jobs,
+                  'test/share',
+                  manual,
+              )
+              hashes = bbr.addon_hashes(final_addon, work / 'verify')
+
+          (out_dir / 'cdhashes.json').write_text(json.dumps(dict(cdhashes=hashes, pagesize=pagesize), indent=2) + '\n')
+          receipt = plugin / 'bundle-receipt.json'
+          if receipt.is_file():
+              shutil.copy2(receipt, out_dir / 'bundle-receipt.json')
+              doc = json.loads(receipt.read_text())
+              (out_dir / 'trust.json').write_text(json.dumps(dict(
+                  cdhash=doc['cdhash'],
+                  bundle='NativeAdrenoMetal.bundle',
+                  driver=doc.get('driver', 'NativeAdrenoMetalV2'),
+                  driver_rev=doc.get('driver_rev'),
+                  pagesize=pagesize,
+              ), indent=2) + '\n')
+          print('CDHashes:', hashes)
+          print('Output:', sorted(p.name for p in out_dir.iterdir()))
+          PY
+
+      - name: Upload macOS 27.3 GPU addon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos27-gpu-addon
+          path: |
+            UniXNU/build/addon-out/gpuaddon-macos27.bin
+            UniXNU/build/addon-out/cdhashes.json
+            UniXNU/build/addon-out/trust.json
+            UniXNU/build/addon-out/bundle-receipt.json
+          retention-days: 14

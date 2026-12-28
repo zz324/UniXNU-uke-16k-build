@@ -1,0 +1,352 @@
+name: package
+
+# scripts/package.sh of this repository on a macOS runner, with the UniXNU, UniXNU-sm7675-common and
+# uefi-uke checkouts beside it: the layout board.toml [package] unixnu names, the layout feeds.toml's
+# sm7675 "local" entry names, and the layout the workspace itself has (work/push/macOS-ForUke next to
+# work/push/UniXNU and work/push/UniXNU-sm7675-common). One run packages one OS profile — board.toml
+# [package.defconfig] picks the configuration of that profile — and offers the boot image, the payload,
+# the prelinked kernel and the manifest as its artifacts.
+#
+# The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is baked into the images,
+# so a run's artifacts serve that device alone: download them, then delete the run (gh run delete).
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options:
+          # board.toml [package.defconfig]: this board's thin 26C5035r identity -> uke-macos_defconfig.
+          - macos-27.3-uke
+          # upstream's own 27.3 profile, the identity [ipsw] declares -> uke_defconfig (no archives).
+          - macos-27.3-26C5035r
+        default: macos-27.3-uke
+      runner:
+        description: "GitHub Actions macOS runner (Intel avoids ARM64 capacity queue)"
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-15-intel
+          - macos-26
+        default: macos-26-intel
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare-firmware:
+    uses: ./.github/workflows/fetch-xiaomi-firmware.yml
+    with:
+      rom: cn
+      checkout_path: device
+      cache_key: v1-cn
+
+  package:
+    needs: prepare-firmware
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      # The driver. Pinned: profiles/os/macos-27.3-uke (the profile [board] os_profile names) exists in
+      # this fork only; upstream UniXNU/UniXNU carries macos-27.3-26C5035r and no uke profile. The commit
+      # is the fork's macos tip of 2026-11-11.
+      - name: Check out UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+          submodules: recursive
+
+      # The SoC layer. feeds.toml declares it with "local = ../UniXNU-sm7675-common", and resolve_soc()
+      # raises "soc sm7675: ... is not a directory" instead of falling back to the git pin, so the
+      # checkout has to sit beside the device repository like the workspace one does. Same commit as the
+      # feeds.toml pin.
+      - name: Check out the SM7675 SoC layer
+        uses: actions/checkout@v4
+        with:
+          repository: Allenwdk/UniXNU-sm7675-common
+          ref: e5c8d35c32381613e72d37b5dfdc3d65c923b39e
+          path: UniXNU-sm7675-common
+
+      # ArmSmmu4K with ArmSmmu4KDevice (MAIR index 2 Device-nGnRnE) required by QcomIris IrisMmu.c.
+      - name: Check out ArmSmmu4K (with Device MMIO support)
+        uses: actions/checkout@v4
+        with:
+          repository: Allenwdk/ArmSmmu4K
+          ref: e02c5e23cc468d6cd8492ef5079220a80c3a0dbd
+          path: ArmSmmu4K
+
+      # The device firmware: board.toml [firmware] names Platforms/Xiaomi/ukePkg/uke.dsc and
+      # Resources/Configs/uke.toml of this checkout, and the boot image step takes it as --uefi.
+      # Omit submodules: recursive here — firmware.py shallow-inits only the 4 submodules board.toml
+      # needs (Mu_Basecore is provided separately), avoiding 15+ minute openssl fuzz/boringssl clones.
+      - name: Check out the device firmware
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/uefi-uke
+          ref: uke
+          path: uefi-uke
+
+      - name: Prepare uefi-uke for open-source CI build
+        run: |
+          set -euo pipefail
+          # uefi-uke distributes no proprietary Qualcomm binaries: disable UKE_VENDOR_BUTTONS
+          # (open-source UkeButtonsDxe / UKE_BUTTONS_DRIVER=1 already provides volume/power keys)
+          # and provide an empty placeholder for unused SecParti.cfg (only read when UKE_VENDOR_HW=1).
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          dsc = Path('uefi-uke/Platforms/Xiaomi/ukePkg/uke.dsc')
+          text = dsc.read_text()
+          new_text, n = re.subn(r'^(\s*UKE_VENDOR_BUTTONS\s*=\s*)1\b', r'\g<1>0', text, flags=re.M)
+          assert n == 1, f'Expected 1 UKE_VENDOR_BUTTONS=1 in uke.dsc, replaced {n}'
+          dsc.write_text(new_text)
+          sec = Path('uefi-uke/Binaries/uke/RawFiles/SecParti.cfg')
+          sec.parent.mkdir(parents=True, exist_ok=True)
+          if not sec.exists():
+              sec.write_text('# Placeholder for open-source UKE_VENDOR_HW=0 CI build\n')
+          print('Prepared uefi-uke: UKE_VENDOR_BUTTONS=0 and placeholder SecParti.cfg')
+          PY
+
+      - name: Restore Xiaomi firmware cache (GPU, VPU, touch, Bluetooth, devauth)
+        uses: actions/cache/restore@v4
+        with:
+          path: device/.cache/firmware
+          key: uke-xiaomi-firmware-device-v1-cn
+          restore-keys: uke-xiaomi-firmware-device-
+
+      - name: tools
+        run: |
+          set -euo pipefail
+          ARCH=$(uname -m)
+          # 1. Prebuilt LLVM 23.1.7 + LLD 23.1.7 + dtc + bison + unifdef from conda-forge
+          #    (avoids 2+ hour Homebrew source builds on Intel macOS; installs clang-23 without cctools/ld64)
+          mkdir -p "$HOME/.local/bin" "$HOME/llvm"
+          if [ "$ARCH" = "arm64" ]; then
+            MM_SUBDIR="osx-arm64"
+            IPSW_URL="https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_arm64.tar.gz"
+          else
+            MM_SUBDIR="osx-64"
+            IPSW_URL="https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz"
+          fi
+          curl -fsSL "https://micro.mamba.pm/api/micromamba/${MM_SUBDIR}/latest" | tar -xj -C "$HOME/.local" bin/micromamba
+          PKGS=(clang-23=23.1.7 llvm-tools=23.1.7 lld=23.1.7 dtc bison unifdef)
+          command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
+          command -v ninja >/dev/null 2>&1 || PKGS+=(ninja)
+          command -v pkg-config >/dev/null 2>&1 || PKGS+=(pkg-config)
+          "$HOME/.local/bin/micromamba" create -y -p "$HOME/llvm" -c conda-forge "${PKGS[@]}"
+          LLVM_BIN="$HOME/llvm/bin"
+          ln -sf clang-23 "$LLVM_BIN/clang++-23"
+          [ -e "$LLVM_BIN/lld-link" ] || ln -sf lld "$LLVM_BIN/lld-link"
+          MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          cat > "$LLVM_BIN/clang" <<EOF
+          #!/bin/sh
+          for a in "\$@"; do
+            case "\$a" in
+              --version|-v|-dumpversion|--target=*|-target|-isysroot|-isysroot=*|--sysroot=*)
+                exec "$LLVM_BIN/clang-23" "\$@"
+                ;;
+            esac
+          done
+          exec "$LLVM_BIN/clang-23" -isysroot "$MACOS_SDK" "\$@"
+          EOF
+          CXX_INC=""
+          if [ -d "$MACOS_SDK/usr/include/c++/v1" ]; then
+            CXX_INC="-isystem $MACOS_SDK/usr/include/c++/v1"
+          fi
+          cat > "$LLVM_BIN/clang++" <<EOF
+          #!/bin/sh
+          for a in "\$@"; do
+            case "\$a" in
+              --version|-v|-dumpversion|--target=*|-target|-isysroot|-isysroot=*|--sysroot=*)
+                exec "$LLVM_BIN/clang++-23" "\$@"
+                ;;
+            esac
+          done
+          exec "$LLVM_BIN/clang++-23" -isysroot "$MACOS_SDK" $CXX_INC "\$@"
+          EOF
+          chmod +x "$LLVM_BIN/clang" "$LLVM_BIN/clang++"
+
+          # Link into Homebrew's expected llvm/lld prefixes so scripts calling `brew --prefix llvm` work
+          if command -v brew >/dev/null 2>&1; then
+            for formula in llvm lld; do
+              PREFIX="$(brew --prefix "$formula")"
+              mkdir -p "$(dirname "$PREFIX")"
+              [ -e "$PREFIX" ] || ln -sfn "$HOME/llvm" "$PREFIX"
+            done
+          fi
+
+          # 2. Prebuilt ipsw binary + tiny zero-dep mtools
+          curl -fsSL "$IPSW_URL" | tar -xz -C "$HOME/.local/bin" ipsw
+          chmod +x "$HOME/.local/bin/ipsw"
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          command -v mformat >/dev/null 2>&1 || brew install mtools
+
+          {
+            echo "$LLVM_BIN"
+            echo "$HOME/.local/bin"
+          } >> "$GITHUB_PATH"
+          export PATH="$LLVM_BIN:$HOME/.local/bin:$PATH"
+
+          # Fail fast, naming the tool, before forty minutes of build.
+          ok=1
+          for t in clang clang++ xcodebuild xcrun make git python3 ninja cmake dtc fdtget fdtput aea \
+                   compression_tool mformat mcopy ipsw bison unifdef patch; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link ld.lld llvm-lib llvm-rc llvm-ar llvm-nm llvm-objcopy llvm-size llvm-readelf; do
+            [ -e "$LLVM_BIN/$t" ] || { echo "missing tool: $t"; ok=0; }
+          done
+          xcrun -f iig >/dev/null || { echo "missing tool: xcrun iig"; ok=0; }
+          [ "$ok" = 1 ]
+          clang --version | head -n 2
+          printf '#include <stdio.h>\nint main(void){return 0;}\n' | clang -x c - -o /tmp/host-smoke && /tmp/host-smoke
+          printf '#include <vector>\n#include <iostream>\nint main(){std::vector<int> v={1,2}; return v.size()==2?0:1;}\n' | clang++ -x c++ -std=c++17 - -o /tmp/host-cxx-smoke && /tmp/host-cxx-smoke
+          clang --target=aarch64-unknown-windows -c -x c /dev/null -o /tmp/uefi-smoke.obj
+          clang --target=aarch64-none-elf -c -x c /dev/null -o /tmp/elf-smoke.o
+          rm -f /tmp/host-smoke /tmp/host-cxx-smoke /tmp/uefi-smoke.obj /tmp/elf-smoke.o
+
+      # The same fail-fast for the checkouts: a missing sibling used to surface as "soc sm7675: ... is
+      # not a directory" eight minutes into the run, or as a firmware step without a platform.
+      - name: layout
+        working-directory: device
+        run: |
+          ok=1
+          for path in ../UniXNU/unixnu ../UniXNU/scripts/unixnu/cli.py \
+                      ../UniXNU-sm7675-common/soc.toml \
+                      ../ArmSmmu4K/ArmSmmu4K.h \
+                      ../uefi-uke/Resources/Configs/uke.toml \
+                      ../uefi-uke/Platforms/Xiaomi/ukePkg/uke.dsc \
+                      ../uefi-uke/Resources/Scripts/mkbootimg.py \
+                      ../uefi-uke/Resources/DTBs/uke.dtb; do
+            [ -e "$path" ] || { echo "missing checkout path: $path"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: platform seed
+        env:
+          seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo 'UNIXNU_UNIQUE_CHIP_ID secret not set; using synthetic placeholder seed 00C0FFEE for CI packaging (repacked locally with real device seed).'
+            seed="00C0FFEE"
+          fi
+          echo "RESOLVED_CHIP_SEED=$seed" >> "$GITHUB_ENV"
+
+      - name: Download 130 GiB auto-login Data seed artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data-seed
+          gh run download 52092594954 -R "expression998/UniXNU-uke-macOS" -n uke-macos-data-seed-130g -D data-seed
+          ls -lh data-seed/data.dbr
+
+      - name: Cache driver external sources (Ath12kWifi, QcomIris, QcaBluetooth)
+        uses: actions/cache@v4
+        with:
+          path: |
+            device/drivers/Ath12kWifi/deps
+            device/drivers/QcomIris/deps
+            device/drivers/QcaBluetooth/out/linux
+          key: uke-driver-deps-v1-${{ hashFiles('device/drivers/Ath12kWifi/tools/source-lock.json', 'device/drivers/QcomIris/tools/source-lock.json', 'device/drivers/QcaBluetooth/tools/source-lock.json') }}
+
+      - name: Fetch and preflight driver external sources, DTS, and UEFI map
+        run: |
+          set -euo pipefail
+          python3 device/drivers/Ath12kWifi/tools/fetch-sources.py
+          python3 device/drivers/QcomIris/tools/fetch-sources.py
+          python3 device/drivers/QcaBluetooth/tools/prepare-linux.py
+          # Fail-fast preflight BEFORE the 25-minute XNU build:
+          bash device/drivers/Ath12kWifi/tools/prepare.sh
+          python3 device/drivers/Ath12kWifi/tools/prepare-ath11k.py
+          python3 device/drivers/Ath12kWifi/tools/stage-wcn6750-qmi.py
+          (cd device && UNIXNU_UEFI=../uefi-uke UNIXNU_DTB=../uefi-uke/Resources/DTBs/uke.dtb python3 scripts/check-uke.py)
+          python3 device/scripts/build-qcom-dwc3.py --check-headers
+          python3 device/scripts/build-qca-bluetooth.py --check
+          xcrun clang -fsyntax-only -std=gnu11 -Wall -Wno-unused-parameter -Wno-sign-compare \
+            -I device/drivers/QcaBluetooth/include -I device/drivers/QcaBluetooth/src \
+            -I device/drivers/QcaBluetooth/shim -I device/drivers/QcaBluetooth/out/linux \
+            device/drivers/QcaBluetooth/src/qbt_core.c device/drivers/QcaBluetooth/src/qbt_linux.c \
+            device/drivers/QcaBluetooth/src/qbt_geni.c device/drivers/QcaBluetooth/out/linux/btqca.c
+          xcrun clang -fsyntax-only -std=gnu11 -Wall -Wno-unused-parameter -Wno-sign-compare \
+            -I device/drivers/QcomIris/include -I device/drivers/QcomIris/src -I device/drivers/QcomIris/shim \
+            -I device/drivers/QcomIris/deps/linux/drivers/media/platform/qcom/iris \
+            -I ArmSmmu4K device/drivers/QcomIris/src/*.c
+          python3 - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          dev = Path('device')
+          if (dev / '.cache/firmware/devauth/devauth.mdt').is_file():
+              spec = importlib.util.spec_from_file_location('ka', str(dev / 'scripts/keyboard-auth-assets.py'))
+              ka = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(ka)
+              info = ka.generate(dev, Path('/tmp/preflight-devauth.c'))
+              print(f'Preflight devauth TA packed cleanly: {info["bytes"]} B (mdt {info["mdt_bytes"]} B)')
+              Path('/tmp/preflight-devauth.c').unlink(missing_ok=True)
+          PY
+          dtc -I dts -O dtb -i UniXNU-sm7675-common/dts -o /tmp/preflight-hardware.dtb device/dts/uke.dts
+          python3 - <<'PY'
+          import sys, tempfile, tomllib
+          from pathlib import Path
+          sys.path.insert(0, 'UniXNU/scripts')
+          from unixnu.devicetree import generate
+          from unixnu import bootimg
+          board = tomllib.loads(Path('device/board.toml').read_text())
+          adt = generate('/tmp/preflight-hardware.dtb', board, unique_chip_id='00C0FFEE', data=True, root_policies=True)
+          with tempfile.TemporaryDirectory() as tmp:
+              shim = bootimg.compile_shim(Path('uefi-uke'), 0xA7100000, 0x500000, True, Path(tmp))
+              patched = bootimg.patch_dtb(Path('uefi-uke/Resources/DTBs/uke.dtb').read_bytes(), board.get('bootimg', {}).get('dtb_node', []), Path(tmp))
+          print(f'Preflight ADT ({len(adt)} B), BootShim ({len(shim)} B), patched uke.dtb ({len(patched)} B) OK')
+          PY
+          rm -f /tmp/preflight-hardware.dtb
+
+      - name: package
+        working-directory: device
+        env:
+          UNIXNU_DEVICE: ${{ github.workspace }}/device
+          UNIXNU_DTB: ${{ github.workspace }}/uefi-uke/Resources/DTBs/uke.dtb
+          UNIXNU_UNIQUE_CHIP_ID: ${{ env.RESOLVED_CHIP_SEED }}
+          GITHUB_TOKEN: ${{ github.token }}
+          OS_PROFILE: ${{ inputs.os }}
+        run: scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-uke --local-module sm7675=../UniXNU-sm7675-common --local-module kit:ArmSmmu4K=../ArmSmmu4K --data-ramdisk ../data-seed/data.dbr
+
+      - name: images
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-${{ inputs.os }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            UniXNU/out/uke/*/*/boot/boot.img
+            UniXNU/out/uke/*/*/payload/payload.img
+            UniXNU/out/uke/*/*/kernel/kernel.macho
+            UniXNU/out/uke/*/*/package.manifest.json
+            UniXNU/out/uke/*/*/tree/build/sheng-source-storage/root-policies.bin
+            UniXNU/out/uke/*/*/device-tree/hardware.dtb
+            uefi-uke/Build/ukePkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
+            uefi-uke/Resources/DTBs/uke.dtb
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-failure-logs-${{ github.run_number }}
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/uke/*/*/logs/**
