@@ -29,7 +29,8 @@ enum : uint32_t {
     RecordCounterOffset = 48,
     RecordBvRptrAddrOffset = 56
 };
-extern "C" {volatile uint32_t native_adreno_switch_log[NativeAdrenoSwitchLogRows][NativeAdrenoSwitchLogWords];volatile uint32_t native_adreno_switch_count;volatile uint32_t native_adreno_diag;}
+extern "C" {volatile uint32_t native_adreno_switch_log[NativeAdrenoSwitchLogRows][NativeAdrenoSwitchLogWords];volatile uint32_t native_adreno_switch_count;}
+extern "C" volatile uint32_t native_adreno_diag;   /* NativeAdrenoSubmit.cpp */
 enum : uint32_t {RegRbbmStatus=0x0210,RegRbbmInt0Status=0x0201,RegCpHwFault=0x0821,RegCpRbRptr=0x0806,RegCpRbWptr=0x0807};
 static void put32(uint8_t *at,uint32_t value)
 {
