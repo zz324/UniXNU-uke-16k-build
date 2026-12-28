@@ -111,7 +111,7 @@ board_id = 4
 # first_lba and last_lba are the GPT entry "userdata" of LUN 0, read from the tablet.
 [userdata]
 first_lba = 0x2d3000
-last_lba = 0x38417fa             # this unit: 58,988,539 x 4096 B = 225.0 GiB (12 GB reference: 0x3b147fa)
+last_lba = 0x1d497fa             # this unit (8+128 GB): 0x1A767FB000 B = 105.85 GiB (0x38417fa: 225 GiB 256 GB unit)
 lba_bytes = 4096
 windows = [
   { name = "OS", component = "OS" },
@@ -207,7 +207,7 @@ tables_in_userdata = true
 tool = "scripts/build-boot-runtime.py"
 target = "macos27"
 build = "26C5035r"
-data_gib = 130
+data_gib = 80
 skip_setup = true
 # gpu_addon = false
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]

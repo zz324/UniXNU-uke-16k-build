@@ -248,13 +248,13 @@ jobs:
           fi
           echo "RESOLVED_CHIP_SEED=$seed" >> "$GITHUB_ENV"
 
-      - name: Download 130 GiB auto-login Data seed artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Download 80 GiB auto-login Data seed and stock vendor_boot_a (128 GB unit)
         run: |
-          mkdir -p data-seed
-          gh run download 52092594954 -R "expression998/UniXNU-uke-macOS" -n uke-macos-data-seed-130g -D data-seed
-          ls -lh data-seed/data.dbr
+          set -euo pipefail
+          mkdir -p data-seed inputs
+          curl -fsSL --retry 5 -o data-seed/data.dbr https://github.com/zz324/macOS-ForUke/releases/download/uke128-inputs/data.dbr
+          curl -fsSL --retry 5 -o inputs/vendor_boot_a.img https://github.com/zz324/macOS-ForUke/releases/download/uke128-inputs/vendor_boot_a.img
+          ls -lh data-seed/data.dbr inputs/vendor_boot_a.img
 
       - name: Cache driver external sources (Ath12kWifi, QcomIris, QcaBluetooth)
         uses: actions/cache@v4
@@ -323,7 +323,25 @@ jobs:
           UNIXNU_UNIQUE_CHIP_ID: ${{ env.RESOLVED_CHIP_SEED }}
           GITHUB_TOKEN: ${{ github.token }}
           OS_PROFILE: ${{ inputs.os }}
-        run: scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-uke --local-module sm7675=../UniXNU-sm7675-common --local-module kit:ArmSmmu4K=../ArmSmmu4K --data-ramdisk ../data-seed/data.dbr
+        run: |
+          scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-uke \
+            --local-module sm7675=../UniXNU-sm7675-common --local-module kit:ArmSmmu4K=../ArmSmmu4K \
+            --data-ramdisk ../data-seed/data.dbr \
+            --kernel-arg gpu-metal=2 --kernel-arg dpu-ubwc=2 --kernel-arg acm=3 \
+            --kernel-arg sep=3 --kernel-arg gunyah-probe=1 --kernel-arg gunyah-cma-mb=2048
+
+      - name: vendor_boot from stock vendor_boot_a + payload ramdisk
+        working-directory: device
+        run: |
+          set -euo pipefail
+          PAYLOAD=$(ls ../UniXNU/out/uke/*/*/payload/payload.img | head -1)
+          echo "payload: $PAYLOAD"
+          mkdir -p ../out
+          python3 ../UniXNU/unixnu vendor_boot -D . \
+            --stock ../inputs/vendor_boot_a.img \
+            --ramdisk "$PAYLOAD" \
+            -o ../out/vendor_boot.img
+          ls -l ../out/vendor_boot.img
 
       - name: images
         uses: actions/upload-artifact@v4
@@ -338,6 +356,7 @@ jobs:
             UniXNU/out/uke/*/*/package.manifest.json
             UniXNU/out/uke/*/*/tree/build/sheng-source-storage/root-policies.bin
             UniXNU/out/uke/*/*/device-tree/hardware.dtb
+            out/vendor_boot.img
             uefi-uke/Build/ukePkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
             uefi-uke/Resources/DTBs/uke.dtb
 
